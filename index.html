@@ -483,7 +483,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let selectedEl      = null;
     let timerInt        = null;
     let remaining       = 0;
-    let startTimestamp  = null;   // wall-clock when START pressed
+    let startTimestamp  = null;   // wall-clock when START pressed (go beep for 2-min walks)
+    let pendingStartRow = null;   // 2-min walk Start row, held until the go beep
     // Background med timer
     let medTimerRunning   = false;
     let medTimerStart     = null; // Date object
@@ -506,12 +507,22 @@ document.addEventListener('DOMContentLoaded', () => {
         {label:'stturn'}, {label:'dtturn'}, {label:'stshuf'},
         {label:'stagil'}, {label:'stdoor'}
     ];
+    // 2-minute walks: the APDM starts recording ~3 s after START is pressed, so
+    // these walks count down from 123 s (120 s + 3 s). A double "go" beep at the
+    // 120 s mark (3 s after START) signals that the APDM is recording and the
+    // 2 minutes have begun. Log rows per walk: "Start Pressed" (button press),
+    // "Start" (go beep, APDM recording) and "Stop", so Start->Stop and Duration
+    // cover the 120 s recording. STOP before the beep logs "Cancelled" instead.
+    // The 3 s is a fixed offset from START, not a signal read from the APDM; set
+    // APDM_DELAY to 0 for a plain 120 s countdown with a single Start row.
+    const APDM_DELAY = 3;                  // seconds
+    const WALK_2MIN  = 120 + APDM_DELAY;   // = 123 s on the countdown
     const CONT_WALK_TASKS = [
-        {label:'st2mwalk', dur:120}, {label:'dt2mwalk', dur:120}
+        {label:'st2mwalk', dur:WALK_2MIN}, {label:'dt2mwalk', dur:WALK_2MIN}
     ];
     const AR_TASKS = [
-        {label:'arltfpwalk'}, {label:'arlt2mwalk', dur: 120}, {label:'arhtfpwalk'},
-        {label:'arht2mwalk', dur: 120}, {label:'arltturn'}, {label:'arhtturn'}
+        {label:'arltfpwalk'}, {label:'arlt2mwalk', dur:WALK_2MIN}, {label:'arhtfpwalk'},
+        {label:'arht2mwalk', dur:WALK_2MIN}, {label:'arltturn'}, {label:'arhtturn'}
     ];
     // Protocol builder — state-aware
     function buildProtocol(visit, medState) {
@@ -679,6 +690,14 @@ document.addEventListener('DOMContentLoaded', () => {
             [1318.51,  0.50, 0.55, 0.40],
         ]);
     }
+    // APDM "go" signal at the 120 s mark of a 2-minute walk (3 s after START):
+    // high double beep, distinct from the start tone and the end chime
+    function playGoBeep() {
+        playTune([
+            [1174.66, 0.00, 0.15, 0.50],
+            [1174.66, 0.22, 0.15, 0.50],
+        ]);
+    }
     // 1-hour med period complete: warm 4-note bell phrase
     function playMedChime() {
         playTune([
@@ -808,26 +827,49 @@ document.addEventListener('DOMContentLoaded', () => {
         isTiming = true;
         startTimestamp = new Date();
         currentTrialName = stepBidsName({ label: selectedEl.dataset.label });
-        logEntry({
+        const startRow = {
             bidsName: currentTrialName,
             modality: selectedEl.dataset.modality || '—',
             event:    'Start',
             notes:    $('notesInput').value,
             syncExpected: selectedEl.dataset.syncExpected === '1',
-        });
-        if (parseInt(selectedEl.dataset.dur) > 0) {
-            remaining = parseInt(selectedEl.dataset.dur);
+        };
+        const dur = parseInt(selectedEl.dataset.dur) || 0;
+        // 2-minute walks: log the button press now as its own "Start Pressed" row,
+        // and hold the Start row until the go beep (APDM recording) so Start->Stop
+        // and Duration cover the 120 s recording rather than the full 123 s.
+        if (APDM_DELAY > 0 && dur > APDM_DELAY) {
+            logEntry({ ...startRow, event: 'Start Pressed' });
+            pendingStartRow = startRow;
+        } else {
+            logEntry(startRow);
+        }
+        if (dur > 0) {
+            remaining = dur;
             startCountdown();
         }
         updateUIStates();
     }
     function startCountdown() {
+        // Go beep when the countdown reaches (duration - APDM_DELAY): 120 s on a
+        // 123 s walk, i.e. 3 s after START, once the APDM has started recording.
+        // The held Start row is logged at that moment and Duration is timed from it.
+        // Pressing STOP before then cancels the attempt (see handleStop).
+        const goMark = remaining - APDM_DELAY;
         $('activeSelectionDisplay').classList.add('timer-active');
         $('countdownDisplay').classList.remove('hidden');
         $('countdownDisplay').textContent = remaining + "s";
         timerInt = setInterval(() => {
             remaining--;
             $('countdownDisplay').textContent = remaining + "s";
+            if (goMark > 0 && remaining === goMark) {
+                playGoBeep();
+                if (pendingStartRow) {
+                    startTimestamp = new Date();
+                    logEntry(pendingStartRow);
+                    pendingStartRow = null;
+                }
+            }
             if (remaining <= 0) { clearInterval(timerInt); playChime(); handleStop(); }
         }, 1000);
     }
@@ -838,6 +880,15 @@ document.addEventListener('DOMContentLoaded', () => {
         isTiming = false;
         $('activeSelectionDisplay').classList.remove('timer-active');
         $('countdownDisplay').classList.add('hidden');
+        if (pendingStartRow) {
+            // Stopped during the 3 s APDM lead-in, before the APDM was recording:
+            // logged as "Cancelled" (not "Stop", so QC doesn't count it) and the walk
+            // stays selected (not done) so it can be restarted.
+            logEntry({ ...pendingStartRow, event: 'Cancelled', notes: $('notesInput').value });
+            pendingStartRow = null;
+            updateUIStates();
+            return;
+        }
         const duration = startTimestamp ? Math.round((Date.now() - startTimestamp.getTime()) / 1000) : null;
         logEntry({
             bidsName: currentTrialName,
